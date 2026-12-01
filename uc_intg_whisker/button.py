@@ -20,7 +20,27 @@ if TYPE_CHECKING:
 _LOG = logging.getLogger(__name__)
 
 
-class StartCleaningButton(ButtonEntity):
+class _WhiskerButton(ButtonEntity):
+    """Base button that follows the availability of its robot."""
+
+    _device: WhiskerDevice
+    _key: str
+
+    async def sync_state(self) -> None:
+        snap = self._device.robot_snapshot(self._key)
+        available = (
+            self._device.state != "UNAVAILABLE" and snap is not None and snap["online"]
+        )
+        self.update(
+            {
+                button.Attributes.STATE: button.States.AVAILABLE
+                if available
+                else button.States.UNAVAILABLE
+            }
+        )
+
+
+class StartCleaningButton(_WhiskerButton):
     """Trigger a clean cycle on a robot."""
 
     def __init__(
@@ -34,6 +54,7 @@ class StartCleaningButton(ButtonEntity):
             f"{meta['name']} Clean Cycle",
             cmd_handler=self._handle_command,
         )
+        self.subscribe_to_device(device)
 
     async def _handle_command(
         self, entity: button.Button, cmd_id: str, params: dict[str, Any] | None
@@ -44,7 +65,7 @@ class StartCleaningButton(ButtonEntity):
         return StatusCodes.NOT_IMPLEMENTED
 
 
-class ResetDrawerButton(ButtonEntity):
+class ResetDrawerButton(_WhiskerButton):
     """Reset the waste drawer gauge on a Litter-Robot 3."""
 
     def __init__(
@@ -58,6 +79,7 @@ class ResetDrawerButton(ButtonEntity):
             f"{meta['name']} Reset Waste Drawer",
             cmd_handler=self._handle_command,
         )
+        self.subscribe_to_device(device)
 
     async def _handle_command(
         self, entity: button.Button, cmd_id: str, params: dict[str, Any] | None
@@ -68,7 +90,7 @@ class ResetDrawerButton(ButtonEntity):
         return StatusCodes.NOT_IMPLEMENTED
 
 
-class ResetButton(ButtonEntity):
+class ResetButton(_WhiskerButton):
     """Reset a Litter-Robot 4."""
 
     def __init__(
@@ -82,6 +104,7 @@ class ResetButton(ButtonEntity):
             f"{meta['name']} Reset",
             cmd_handler=self._handle_command,
         )
+        self.subscribe_to_device(device)
 
     async def _handle_command(
         self, entity: button.Button, cmd_id: str, params: dict[str, Any] | None
@@ -92,7 +115,7 @@ class ResetButton(ButtonEntity):
         return StatusCodes.NOT_IMPLEMENTED
 
 
-class GiveSnackButton(ButtonEntity):
+class GiveSnackButton(_WhiskerButton):
     """Dispense a snack on a Feeder-Robot."""
 
     def __init__(
@@ -106,6 +129,7 @@ class GiveSnackButton(ButtonEntity):
             f"{meta['name']} Give Snack",
             cmd_handler=self._handle_command,
         )
+        self.subscribe_to_device(device)
 
     async def _handle_command(
         self, entity: button.Button, cmd_id: str, params: dict[str, Any] | None

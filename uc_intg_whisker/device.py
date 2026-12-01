@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import ssl
+import time
 from typing import Any, Callable
 
 import aiohttp
@@ -28,6 +29,9 @@ from uc_intg_whisker.const import DEFAULT_WAIT_TIMES, POLL_INTERVAL
 _LOG = logging.getLogger(__name__)
 
 _SUPPORTED_TYPES = (LitterRobot3, LitterRobot4, FeederRobot)
+
+_RETRY_MIN, _RETRY_MAX = 30, 900
+_RELOGIN_AFTER_FAILED_POLLS = 3
 
 KIND_LR3 = "lr3"
 KIND_LR4 = "lr4"
@@ -106,6 +110,10 @@ class WhiskerDevice(PollingDevice):
         self._account: Account | None = None
         self._session: aiohttp.ClientSession | None = None
         self._connected: bool = False
+        self._closing: bool = False
+        self._retry_at: float = 0.0
+        self._retry_delay: float = _RETRY_MIN
+        self._failed_polls: int = 0
 
         self._state: str = "UNAVAILABLE"
         self._robots: dict[str, Any] = {}
@@ -144,39 +152,65 @@ class WhiskerDevice(PollingDevice):
         # Serialize the framework's concurrent connect() calls (device-added +
         # subscribe + r2-connect paths) so only one poll loop is ever started.
         async with self._lifecycle_lock:
+            self._closing = False
+            self._retry_at = 0.0
             return await super().connect()
 
     async def establish_connection(self) -> None:
-        async with self._connect_lock:
-            if self._account is None:
-                connector = aiohttp.TCPConnector(ssl=self._ssl_ctx)
-                self._session = aiohttp.ClientSession(connector=connector)
-                self._account = Account(websession=self._session)
+        await self._login()
 
-            if not self._connected:
-                _LOG.info("[%s] Connecting to Whisker cloud", self.log_id)
-                await self._account.connect(
-                    username=self._device_config.username,
-                    password=self._device_config.password,
-                    load_robots=True,
-                )
-                self._connected = True
-
-            self._build_robots()
-            if not self._robots:
-                raise ConnectionError(
-                    "No Litter-Robot devices found on this Whisker account"
-                )
-
-            self._snapshot()
-            self._state = "ON"
-            self._persist_robot_metas()
-            _LOG.info(
-                "[%s] Connected - %d Litter-Robot(s)", self.log_id, len(self._robots)
+    async def _login(self) -> None:
+        try:
+            async with self._connect_lock:
+                if self._closing:
+                    return
+                await self._open_account()
+        except Exception as err:  # pylint: disable=broad-exception-caught
+            _LOG.warning(
+                "[%s] Whisker connection failed, retrying in %ds: %s",
+                self.log_id,
+                self._retry_delay,
+                err,
             )
+            await self._teardown()
+            self._state = "UNAVAILABLE"
+            self._retry_at = time.monotonic() + self._retry_delay
+            self._retry_delay = min(self._retry_delay * 2, _RETRY_MAX)
+            self.push_update()
+            return
+        self._retry_delay = _RETRY_MIN
+        self._failed_polls = 0
         # Push immediately so subscribed entities sync the moment we connect
         # (coordinator contract) instead of waiting for the first poll.
         self.push_update()
+
+    async def _open_account(self) -> None:
+        if self._account is None:
+            connector = aiohttp.TCPConnector(ssl=self._ssl_ctx)
+            self._session = aiohttp.ClientSession(connector=connector)
+            self._account = Account(websession=self._session)
+
+        if not self._connected:
+            _LOG.info("[%s] Connecting to Whisker cloud", self.log_id)
+            await self._account.connect(
+                username=self._device_config.username,
+                password=self._device_config.password,
+                load_robots=True,
+            )
+            self._connected = True
+
+        self._build_robots()
+        if not self._robots:
+            raise ConnectionError(
+                "No Litter-Robot devices found on this Whisker account"
+            )
+
+        self._snapshot()
+        self._state = "ON"
+        self._persist_robot_metas()
+        _LOG.info(
+            "[%s] Connected - %d Litter-Robot(s)", self.log_id, len(self._robots)
+        )
 
     def _persist_robot_metas(self) -> None:
         """Keep config.robots in sync with discovered robots (self-heals upgrades
@@ -190,16 +224,24 @@ class WhiskerDevice(PollingDevice):
                 _LOG.debug("[%s] Could not persist robot metadata: %s", self.log_id, err)
 
     async def poll_device(self) -> None:
+        if self._closing:
+            return
         if self._account is None:
+            if time.monotonic() >= self._retry_at:
+                await self._login()
             return
         try:
             await self._update_state()
+            self._failed_polls = 0
             self.push_update()
         except Exception as err:  # pylint: disable=broad-exception-caught
             _LOG.debug("[%s] Poll error: %s", self.log_id, err)
+            self._failed_polls += 1
             if self._state != "UNAVAILABLE":
                 self._state = "UNAVAILABLE"
                 self.events.emit(DeviceEvents.DISCONNECTED, self.identifier)
+            if self._failed_polls >= _RELOGIN_AFTER_FAILED_POLLS:
+                await self._teardown()
 
     async def _update_state(self) -> None:
         try:
@@ -210,22 +252,26 @@ class WhiskerDevice(PollingDevice):
         self._snapshot()
         self._state = "ON"
 
+    async def _teardown(self) -> None:
+        if self._account is not None:
+            try:
+                await self._account.disconnect()
+            except Exception as err:  # pylint: disable=broad-exception-caught
+                _LOG.debug("[%s] Disconnect error: %s", self.log_id, err)
+            self._account = None
+        if self._session is not None and not self._session.closed:
+            try:
+                await self._session.close()
+            except Exception as err:  # pylint: disable=broad-exception-caught
+                _LOG.debug("[%s] Session close error: %s", self.log_id, err)
+            self._session = None
+        self._connected = False
+        self._robots = {}
+
     async def disconnect(self) -> None:
+        self._closing = True
         async with self._connect_lock:
-            if self._account is not None:
-                try:
-                    await self._account.disconnect()
-                except Exception as err:  # pylint: disable=broad-exception-caught
-                    _LOG.debug("[%s] Disconnect error: %s", self.log_id, err)
-                self._account = None
-            if self._session is not None and not self._session.closed:
-                try:
-                    await self._session.close()
-                except Exception as err:  # pylint: disable=broad-exception-caught
-                    _LOG.debug("[%s] Session close error: %s", self.log_id, err)
-                self._session = None
-            self._connected = False
-            self._robots = {}
+            await self._teardown()
         self._state = "UNAVAILABLE"
         await super().disconnect()
 

@@ -11,6 +11,7 @@ adapt to the robot model (Litter-Robot 3/4 vs Feeder-Robot).
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import TYPE_CHECKING, Any
 
@@ -180,6 +181,21 @@ class WhiskerRemote(RemoteEntity):
             if not command:
                 return StatusCodes.BAD_REQUEST
             ok = await self._run(command)
+        elif cmd_id == remote.Commands.SEND_CMD_SEQUENCE:
+            sequence = params.get("sequence", []) if params else []
+            if isinstance(sequence, str):
+                sequence = sequence.split(",")
+            commands = [str(c).strip() for c in sequence if str(c).strip()]
+            if not commands:
+                return StatusCodes.BAD_REQUEST
+            delay = int((params or {}).get("delay", 0) or 0) / 1000
+            ok = True
+            for index, command in enumerate(commands):
+                if not await self._run(command):
+                    ok = False
+                    break
+                if delay and index < len(commands) - 1:
+                    await asyncio.sleep(delay)
         else:
             return StatusCodes.NOT_IMPLEMENTED
         return StatusCodes.OK if ok else StatusCodes.SERVER_ERROR

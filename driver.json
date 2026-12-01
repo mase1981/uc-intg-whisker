@@ -1,6 +1,6 @@
 {
   "driver_id": "whisker",
-  "version": "1.0.4",
+  "version": "1.0.5",
   "min_core_api": "0.22.0",
   "name": {
     "en": "Whisker Litter-Robot"
@@ -15,7 +15,7 @@
     "url": "https://github.com/mase1981"
   },
   "home_page": "https://github.com/mase1981/uc-intg-whisker",
-  "release_date": "2026-06-30",
+  "release_date": "2026-12-01",
   "setup_data_schema": {
     "title": {
       "en": "Whisker Litter-Robot Setup"
